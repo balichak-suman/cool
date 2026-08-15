@@ -45,6 +45,8 @@ WebSocketsClient webSocket;
 volatile bool wsConnected = false;
 volatile bool isRecording = false; // Toggle for microphone streaming
 
+SemaphoreHandle_t wsMutex; // Mutex to prevent WebSocket thread collisions
+
 // I2S ESP-IDF v5 Channel Handles
 i2s_chan_handle_t tx_chan; // Speaker
 i2s_chan_handle_t rx_chan; // Microphone
@@ -161,7 +163,11 @@ void micTask(void *pvParameters) {
                 pcm_samples[pcm_count++] = (int16_t)(raw_samples[i] >> 14);
             }
 
-            webSocket.sendBIN((uint8_t*)pcm_samples, pcm_count * 2);
+            // Safely send over WebSocket using Mutex
+            if (xSemaphoreTake(wsMutex, portMAX_DELAY) == pdTRUE) {
+                webSocket.sendBIN((uint8_t*)pcm_samples, pcm_count * 2);
+                xSemaphoreGive(wsMutex);
+            }
 
             chunksSent++;
             if (chunksSent % 50 == 0) {
@@ -300,6 +306,9 @@ void setup() {
 
     setupI2S();
 
+    // Create Mutex for WebSocket thread safety
+    wsMutex = xSemaphoreCreateMutex();
+
     audioRxQueue = xQueueCreate(10, sizeof(AudioChunk_t));
 
     xTaskCreate(micTask, "MicTask", 8192, NULL, 1, NULL);
@@ -320,7 +329,10 @@ void loop() {
         Serial.println("\n[WiFi] Reconnected!");
     }
 
-    webSocket.loop();
+    if (xSemaphoreTake(wsMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        webSocket.loop();
+        xSemaphoreGive(wsMutex);
+    }
 
     if (Serial.available() > 0) {
         String input = Serial.readStringUntil('\n');
@@ -331,7 +343,10 @@ void loop() {
                 Serial.println("\n[APP] *** RECORDING STARTED *** (Sending audio to Gemini)");
             } else {
                 Serial.println("\n[APP] *** RECORDING STOPPED *** (Audio paused)");
-                webSocket.sendTXT("{\"type\": \"stop_recording\"}");
+                if (xSemaphoreTake(wsMutex, portMAX_DELAY) == pdTRUE) {
+                    webSocket.sendTXT("{\"type\": \"stop_recording\"}");
+                    xSemaphoreGive(wsMutex);
+                }
             }
         }
     }

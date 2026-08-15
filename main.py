@@ -86,11 +86,17 @@ async def esp32_to_gemini(esp32_ws: WebSocket, gemini_ws):
                         # Tell Gemini the turn is complete so it generates a response
                         turn_complete_payload = {
                             "clientContent": {
+                                "turns": [
+                                    {
+                                        "role": "user",
+                                        "parts": []
+                                    }
+                                ],
                                 "turnComplete": True
                             }
                         }
                         await gemini_ws.send(json.dumps(turn_complete_payload))
-                        print("Sent turnComplete to Gemini (recording stopped)")
+                        print("Sent turnComplete to Gemini")
                         logger.info("Sent turnComplete to Gemini")
                 except Exception as e:
                     logger.error("Failed to parse text message from ESP32: %s", e)
