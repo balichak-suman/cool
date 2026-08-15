@@ -29,7 +29,7 @@ async def startup_event():
     logger.info("Server started. GEMINI_API_KEY configured: %s", api_key_set)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def health_check():
     """
     HTTP Health Check Endpoint for Render.
