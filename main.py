@@ -125,12 +125,16 @@ async def gemini_to_esp32(gemini_ws, esp32_ws: WebSocket):
 
             try:
                 response = json.loads(raw_response)
+                # Log a snippet of the raw response for debugging
+                snippet = str(raw_response)[:300]
+                logger.info("Raw Gemini msg: %s", snippet)
             except Exception as parse_err:
                 logger.error("Failed to parse Gemini JSON response: %s", parse_err)
                 continue
 
             server_content = response.get("serverContent")
             if not server_content or not isinstance(server_content, dict):
+                # We might receive other messages like tool calls or turnComplete alone
                 continue
 
             model_turn = server_content.get("modelTurn")
