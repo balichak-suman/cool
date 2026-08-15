@@ -1,26 +1,7 @@
 /*
  * ============================================================
  * ESP32-C3 SuperMini — Voice Assistant (Core 3.3.11 Compatible)
- * Stage A: Mic + Spk + WebSocket (No OLED/MPU6050)
- * ============================================================
- * 
- * Hardware:
- *   - ESP32-C3 SuperMini
- *   - INMP441 Microphone (I2S)
- *   - MAX98357A Amplifier (I2S)
- * 
- * Pinout (Shared Clocks on I2S0):
- *   BCLK (Mic SCK & Spk BCLK) -> GPIO 6
- *   WS   (Mic WS  & Spk LRC)  -> GPIO 7
- *   DIN  (Mic SD)             -> GPIO 10 (RX)
- *   DOUT (Spk DIN)            -> GPIO 3  (TX)
- * 
- * Requirements Met:
- *   - Uses ESP-IDF v5 I2S API (driver/i2s_std.h) for Arduino Core 3.x
- *   - 24000Hz Sample Rate, 16-bit output over WS
- *   - 32-bit I2S config + manual shift for INMP441 24-bit output
- *   - Full-duplex RX/TX using i2s_chan_handle_t
- *   - FreeRTOS tasks for Mic (TX to WS) and Spk (RX from WS)
+ * Stage A: Mic + Spk + WebSocket
  * ============================================================
  */
 
@@ -30,6 +11,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
+#include <cstring>
 
 // ============================================================
 // CONFIGURATION
@@ -61,6 +43,7 @@ const bool WS_USE_SSL     = true;
 
 WebSocketsClient webSocket;
 volatile bool wsConnected = false;
+volatile bool isRecording = false; // Toggle for microphone streaming
 
 // I2S ESP-IDF v5 Channel Handles
 i2s_chan_handle_t tx_chan; // Speaker
@@ -79,24 +62,21 @@ typedef struct {
 // ============================================================
 
 void setupI2S() {
-    // 1. Create channels for I2S0 (RX and TX on same port)
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     esp_err_t err = i2s_new_channel(&chan_cfg, &tx_chan, &rx_chan);
     if (err != ESP_OK) {
-        Serial.printf("[I2S] Failed to create channels: %s\n", esp_err_to_name(err));
+        Serial.printf("[I2S] Failed to create channels: %d\n", err);
         return;
     }
 
-    // 2. Configure Standard Mode (Philips I2S)
-    i2s_std_config_t std_cfg = {
+    i2s_std_config_t rx_std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
-        // Use 32-bit slot for correct INMP441 reading (shifted to 16 later)
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = I2S_BCK_IO,
             .ws   = I2S_WS_IO,
-            .dout = I2S_SPK_DOUT_IO,
+            .dout = I2S_GPIO_UNUSED,
             .din  = I2S_MIC_DIN_IO,
             .invert_flags = {
                 .mclk_inv = false,
@@ -106,15 +86,48 @@ void setupI2S() {
         },
     };
 
-    // 3. Initialize both channels
-    i2s_channel_init_std_mode(tx_chan, &std_cfg);
-    i2s_channel_init_std_mode(rx_chan, &std_cfg);
+    i2s_std_config_t tx_std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = I2S_BCK_IO,
+            .ws   = I2S_WS_IO,
+            .dout = I2S_SPK_DOUT_IO,
+            .din  = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv   = false,
+            },
+        },
+    };
 
-    // 4. Enable channels
-    i2s_channel_enable(tx_chan);
-    i2s_channel_enable(rx_chan);
+    err = i2s_channel_init_std_mode(rx_chan, &rx_std_cfg);
+    if (err != ESP_OK) {
+        Serial.printf("[I2S] Failed to init RX channel: %d\n", err);
+        return;
+    }
 
-    Serial.println("[I2S] Initialized ESP-IDF v5 Driver (24000Hz, Mono, 32-bit hardware slot)");
+    err = i2s_channel_init_std_mode(tx_chan, &tx_std_cfg);
+    if (err != ESP_OK) {
+        Serial.printf("[I2S] Failed to init TX channel: %d\n", err);
+        return;
+    }
+
+    err = i2s_channel_enable(rx_chan);
+    if (err != ESP_OK) {
+        Serial.printf("[I2S] Failed to enable RX channel: %d\n", err);
+        return;
+    }
+
+    err = i2s_channel_enable(tx_chan);
+    if (err != ESP_OK) {
+        Serial.printf("[I2S] Failed to enable TX channel: %d\n", err);
+        return;
+    }
+
+    Serial.println("[I2S] Initialized ESP-IDF v5 Driver (Mic Stereo RX + Speaker Mono TX)");
 }
 
 // ============================================================
@@ -133,24 +146,26 @@ void micTask(void *pvParameters) {
         }
 
         size_t bytesRead = 0;
-        // Read 32-bit samples from I2S v5 API
         esp_err_t err = i2s_channel_read(rx_chan, raw_samples, sizeof(raw_samples), &bytesRead, portMAX_DELAY);
         
         if (err == ESP_OK && bytesRead > 0) {
-            int num_samples = bytesRead / 4; 
-            
-            // Convert 32-bit INMP441 output to standard 16-bit PCM
-            for (int i = 0; i < num_samples; i++) {
-                // The INMP441 outputs 24-bit data. Shift right by 14 to fit 16-bit scale.
-                pcm_samples[i] = (int16_t)(raw_samples[i] >> 14);
+            if (!isRecording) {
+                continue; // Skip sending to Gemini if not recording
             }
 
-            // Send 16-bit PCM to server
-            webSocket.sendBIN((uint8_t*)pcm_samples, num_samples * 2);
+            int total_samples = bytesRead / 4; 
+            
+            int pcm_count = 0;
+            for (int i = 0; i < total_samples; i += 2) {
+                // INMP441 is connected to LEFT channel
+                pcm_samples[pcm_count++] = (int16_t)(raw_samples[i] >> 14);
+            }
+
+            webSocket.sendBIN((uint8_t*)pcm_samples, pcm_count * 2);
 
             chunksSent++;
             if (chunksSent % 50 == 0) {
-                Serial.printf("AUDIO SENT bytes=%d (chunk %u)\n", num_samples * 2, chunksSent);
+                Serial.printf("AUDIO SENT bytes=%d\n", pcm_count * 2);
             }
         }
     }
@@ -164,17 +179,19 @@ void spkTask(void *pvParameters) {
     AudioChunk_t chunk;
     
     for (;;) {
-        // Wait for audio chunk from WebSocket event
+        if (audioRxQueue == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
         if (xQueueReceive(audioRxQueue, &chunk, portMAX_DELAY) == pdTRUE) {
             
-            int num_samples = chunk.length / 2; // received as 16-bit PCM
+            int num_samples = chunk.length / 2;
             int16_t* pcm_samples = (int16_t*)chunk.data;
             
-            // Allocate buffer for 32-bit converted data
             int32_t* i2s_data = (int32_t*)malloc(num_samples * 4);
             if (i2s_data) {
                 for (int i = 0; i < num_samples; i++) {
-                    // Shift left by 16 to convert 16-bit PCM up to 32-bit I2S output slot
                     i2s_data[i] = ((int32_t)pcm_samples[i]) << 16;
                 }
 
@@ -197,22 +214,22 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
         case WStype_CONNECTED:
             wsConnected = true;
             Serial.println("[WS] WebSocket connected!");
-            Serial.println("[WS] MIC STREAMING started.");
+            Serial.println("[WS] Type anything in Serial Monitor to START/STOP recording.");
             break;
 
         case WStype_DISCONNECTED:
             wsConnected = false;
             Serial.println("[WS] WebSocket disconnected!");
             
-            // Clear pending audio in queue
-            AudioChunk_t strayChunk;
-            while(xQueueReceive(audioRxQueue, &strayChunk, 0) == pdTRUE) {
-                free(strayChunk.data);
+            if (audioRxQueue != NULL) {
+                AudioChunk_t strayChunk;
+                while(xQueueReceive(audioRxQueue, &strayChunk, 0) == pdTRUE) {
+                    free(strayChunk.data);
+                }
             }
             break;
 
         case WStype_BIN:
-            // Gemini Audio Received
             if (length > 0) {
                 Serial.printf("GEMINI AUDIO RECEIVED bytes=%u\n", length);
                 
@@ -221,8 +238,12 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
                 chunk.data = (uint8_t*)malloc(length);
                 
                 if (chunk.data) {
-                    memcpy(chunk.data, payload, length);
-                    if (xQueueSend(audioRxQueue, &chunk, 0) != pdPASS) {
+                    std::memcpy(chunk.data, payload, length);
+                    if (audioRxQueue != NULL) {
+                        if (xQueueSend(audioRxQueue, &chunk, 0) != pdPASS) {
+                            free(chunk.data);
+                        }
+                    } else {
                         free(chunk.data);
                     }
                 }
@@ -235,6 +256,8 @@ void onWebSocketEvent(WStype_t type, uint8_t* payload, size_t length) {
 }
 
 void setupWebSocket() {
+
+
     if (WS_USE_SSL) {
         webSocket.beginSSL(WS_HOST, WS_PORT, WS_PATH);
     } else {
@@ -254,36 +277,38 @@ void setup() {
 
     Serial.println("\n========================================");
     Serial.println(" ESP32-C3 SuperMini Voice Assistant");
-    Serial.println(" Core 3.3.11 | IDF v5 I2S | 24kHz");
     Serial.println("========================================");
 
-    // Setup WiFi with reconnect logic
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     
     Serial.print("[WiFi] Connecting");
+    int count = 0;
     while (WiFi.status() != WL_CONNECTED) {
         delay(500);
         Serial.print(".");
+        count++;
+
+        if(count > 40) {
+            Serial.println("\n[WiFi] Failed");
+            Serial.print("Status: ");
+            Serial.println(WiFi.status());
+            ESP.restart();
+        }
     }
     Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
 
-    // Setup I2S Hardware
     setupI2S();
 
-    // Create FreeRTOS Queue for audio passing (depth = 10 chunks)
     audioRxQueue = xQueueCreate(10, sizeof(AudioChunk_t));
 
-    // Start FreeRTOS Tasks
-    xTaskCreatePinnedToCore(micTask, "MicTask", 8192, NULL, 1, NULL, 0);
-    xTaskCreatePinnedToCore(spkTask, "SpkTask", 8192, NULL, 1, NULL, 0);
+    xTaskCreate(micTask, "MicTask", 8192, NULL, 1, NULL);
+    xTaskCreate(spkTask, "SpkTask", 8192, NULL, 1, NULL);
 
-    // Setup WebSocket
     setupWebSocket();
 }
 
 void loop() {
-    // Keep WiFi alive
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("[WiFi] Disconnected! Reconnecting...");
         WiFi.disconnect();
@@ -295,6 +320,19 @@ void loop() {
         Serial.println("\n[WiFi] Reconnected!");
     }
 
-    // Process WebSocket events and pings
     webSocket.loop();
+
+    if (Serial.available() > 0) {
+        String input = Serial.readStringUntil('\n');
+        input.trim();
+        if (input.length() > 0) {
+            isRecording = !isRecording;
+            if (isRecording) {
+                Serial.println("\n[APP] *** RECORDING STARTED *** (Sending audio to Gemini)");
+            } else {
+                Serial.println("\n[APP] *** RECORDING STOPPED *** (Audio paused)");
+                webSocket.sendTXT("{\"type\": \"stop_recording\"}");
+            }
+        }
+    }
 }

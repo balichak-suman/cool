@@ -69,7 +69,7 @@ async def esp32_to_gemini(esp32_ws: WebSocket, gemini_ws):
                     "realtimeInput": {
                         "mediaChunks": [
                             {
-                                "mimeType": "audio/pcm;rate=16000",
+                                "mimeType": "audio/pcm;rate=24000",
                                 "data": base64_audio
                             }
                         ]
@@ -78,7 +78,22 @@ async def esp32_to_gemini(esp32_ws: WebSocket, gemini_ws):
 
                 await gemini_ws.send(json.dumps(realtime_payload))
             elif message.get("text"):
-                logger.debug("Text received from ESP32: %s", message.get("text"))
+                text_msg = message.get("text")
+                logger.debug("Text received from ESP32: %s", text_msg)
+                try:
+                    data = json.loads(text_msg)
+                    if data.get("type") == "stop_recording":
+                        # Tell Gemini the turn is complete so it generates a response
+                        turn_complete_payload = {
+                            "clientContent": {
+                                "turnComplete": True
+                            }
+                        }
+                        await gemini_ws.send(json.dumps(turn_complete_payload))
+                        print("Sent turnComplete to Gemini (recording stopped)")
+                        logger.info("Sent turnComplete to Gemini")
+                except Exception as e:
+                    logger.error("Failed to parse text message from ESP32: %s", e)
 
     except (WebSocketDisconnect, asyncio.CancelledError):
         pass
