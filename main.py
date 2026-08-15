@@ -83,21 +83,28 @@ async def esp32_to_gemini(esp32_ws: WebSocket, gemini_ws):
                 try:
                     data = json.loads(text_msg)
                     if data.get("type") == "stop_recording":
-                        # Tell Gemini the turn is complete so it generates a response
-                        turn_complete_payload = {
-                            "clientContent": {
-                                "turns": [
+                        # Sending turnComplete manually while streaming realtimeInput 
+                        # often crashes the Gemini VAD state machine (Error 1007/1011).
+                        # Instead, we send 1.5 seconds of absolute silence. 
+                        # Gemini's VAD will hear the silence and naturally conclude the turn!
+                        
+                        silence_duration_sec = 1.5
+                        silence_bytes = b'\x00' * int(24000 * 2 * silence_duration_sec)
+                        base64_audio = base64.b64encode(silence_bytes).decode("utf-8")
+
+                        realtime_payload = {
+                            "realtimeInput": {
+                                "mediaChunks": [
                                     {
-                                        "role": "user",
-                                        "parts": []
+                                        "mimeType": "audio/pcm;rate=24000",
+                                        "data": base64_audio
                                     }
-                                ],
-                                "turnComplete": True
+                                ]
                             }
                         }
-                        await gemini_ws.send(json.dumps(turn_complete_payload))
-                        print("Sent turnComplete to Gemini")
-                        logger.info("Sent turnComplete to Gemini")
+                        await gemini_ws.send(json.dumps(realtime_payload))
+                        print(f"Sent {silence_duration_sec}s of silence to trigger VAD")
+                        logger.info("Sent silence to trigger Gemini VAD")
                 except Exception as e:
                     logger.error("Failed to parse text message from ESP32: %s", e)
 
