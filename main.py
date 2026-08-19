@@ -164,10 +164,16 @@ async def gemini_to_esp32(gemini_ws, esp32_ws: WebSocket):
                     if raw_audio_b64 and ("audio" in mime_type.lower() or not mime_type):
                         try:
                             audio_bytes = base64.b64decode(raw_audio_b64)
-                            print(f"Gemini audio received:\n{len(audio_bytes)} bytes")
                             logger.info("Gemini audio received: %d bytes", len(audio_bytes))
 
-                            await esp32_ws.send_bytes(audio_bytes)
+                            # The ESP32 cannot handle massive 46KB WebSocket frames.
+                            # We must slice the audio into smaller chunks (e.g., 1920 bytes) 
+                            # to match the ESP32's I2S buffer and prevent fragmentation drops.
+                            CHUNK_SIZE = 1920
+                            for i in range(0, len(audio_bytes), CHUNK_SIZE):
+                                chunk = audio_bytes[i : i + CHUNK_SIZE]
+                                await esp32_ws.send_bytes(chunk)
+                                
                         except Exception as decode_err:
                             logger.error("Error decoding/sending audio bytes: %s", decode_err)
 
